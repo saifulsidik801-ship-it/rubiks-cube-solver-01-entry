@@ -11,10 +11,15 @@
 // tables over the corner/edge permutation coordinates and the slice
 // arrangement. All tables are built at runtime from the cube model, so the
 // repository ships no lookup data. The search keeps going after its first
-// solution for shorter ones until a node budget is spent, and it tries
-// several colour relabellings of each cube (the solver's phase-1 axis is
-// only one of several, and a relabelling that lines the scramble up with a
-// different axis often solves shorter) and keeps the shortest total.
+// solution for shorter ones until a node budget is spent. Each cube is
+// solved on THREE phase-1 axes (U/D, R/L, F/B) by conjugating its cubie
+// state by a whole-cube rotation (which preserves distance from solved),
+// solving the conjugated state, and conjugating the moves back; the
+// shortest verified solution wins. A bare facelet rotation does NOT work
+// (it moves the centres and changes the distance); only the cubie
+// conjugation preserves it. Colour relabelling alone does not work either
+// (it commutes with moves and leaves a recoloured cube, not the canonical
+// solved state the checker demands).
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -494,6 +499,7 @@ class Solver {
     this.budget = nodeBudget;
     this.best = null;
     this.bestLen = Infinity;
+    this.path2len = 0;
     const twist = TWIST.get(cube);
     const flip = FLIP.get(cube);
     const frtobr = FRtoBR.get(cube);
@@ -539,6 +545,7 @@ class Solver {
     const urtodf = this.merge[urtoul * 336 + ubtodf];
     const slicePerm = frtobr % N_SLICE2;
     const d2min = this.dist2(urtodf, urftodlf, slicePerm, parity);
+    this.path2len = 0;
     for (let togo = d2min; d1 + togo < this.bestLen && this.nodes < this.budget; togo++) {
       this.phase2(urtodf, urftodlf, slicePerm, parity, togo, d1);
     }
@@ -579,7 +586,173 @@ class Solver {
 
 // ------------------------------------------------------------------ driver
 
-const NODES_PER_CUBE = Number(process.env.RUBIKS_NODES || 50000000);
+// The three phase-1 axes, as whole-cube rotations. A rotation rho gives a
+// cubie permutation RHO (built by parsing the rotated solved cube). The
+// axis state is the CONJUGATION RHO * cube * RHO^-1 (cubie
+// multiplication): conjugation is an automorphism fixing the solved state,
+// so the conjugated state has the same distance from solved but a
+// different phase-1 axis. Solving it with the standard (U/D-axis) solver
+// and mapping each move's face by rho's face permutation gives a solution
+// for the original cube. A bare facelet rotation does NOT do this (it
+// moves the centres, changes the distance, and the rotated cube is not
+// even a 1-move state when the original is). Colour relabelling alone is
+// NOT this either: it only renames letters, commutes with moves, and
+// leaves a recoloured cube, not the canonical solved state the checker
+// demands. Every mapped-back solution is replayed on the original cube
+// and checked with isSolved() before it is used.
+//
+// Rotations are 3D: x right, y up, z front. Faces: U +y, R +x, F +z,
+// D -y, L -x, B -z. forward(face, r, c) gives a facelet's 3D position;
+// faceRC(face, x, y, z) gives its (r, c) on that face. rho0 = identity
+// (axis U/D), rho1 = Rz90, sends R->U (axis R/L); rho2 = Rx270, sends
+// F->U (axis F/B).
+const FACE_NORM = [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]];
+function fwdPos(face, r, c) {
+  if (face === 0) return [c - 1, 1, r - 1];
+  if (face === 1) return [1, 1 - r, 1 - c];
+  if (face === 2) return [c - 1, 1 - r, 1];
+  if (face === 3) return [c - 1, -1, 1 - r];
+  if (face === 4) return [-1, 1 - r, c - 1];
+  return [1 - c, 1 - r, -1];
+}
+// (r, c) of a facelet on the given face at 3D position (x, y, z).
+function faceRC(face, x, y, z) {
+  if (face === 0) return [z + 1, x + 1];
+  if (face === 1) return [1 - y, 1 - z];
+  if (face === 2) return [1 - y, x + 1];
+  if (face === 3) return [1 - z, x + 1];
+  if (face === 4) return [1 - y, z + 1];
+  return [1 - y, 1 - x];
+}
+const ROT_MATS = [
+  (x, y, z) => [x, y, z],
+  (x, y, z) => [-y, x, z],
+  (x, y, z) => [x, z, -y],
+];
+function buildRotations() {
+  return ROT_MATS.map((mat) => {
+    const posPerm = new Array(54);
+    for (let face = 0; face < 6; face++) {
+      for (let r = 0; r < 3; r++) {
+        for (let c = 0; c < 3; c++) {
+          // Rotate the facelet's position AND its face normal; the new
+          // face comes from the rotated normal, (r, c) from the position.
+          const [x, y, z] = fwdPos(face, r, c);
+          const [nx, ny, nz] = mat(x, y, z);
+          const n = FACE_NORM[face];
+          const [nnx, nny, nnz] = mat(n[0], n[1], n[2]);
+          const nf = FACE_NORM.findIndex((v) => v[0] === nnx && v[1] === nny && v[2] === nnz);
+          const [nr, nc] = faceRC(nf, nx, ny, nz);
+          posPerm[face * 9 + r * 3 + c] = nf * 9 + nr * 3 + nc;
+        }
+      }
+    }
+    const facePerm = new Array(6);
+    for (let face = 0; face < 6; face++) {
+      const [nx, ny, nz] = mat(...FACE_NORM[face]);
+      facePerm[face] = FACE_NORM.findIndex((n) => n[0] === nx && n[1] === ny && n[2] === nz);
+    }
+    const invFace = new Array(6);
+    for (let f = 0; f < 6; f++) invFace[facePerm[f]] = f;
+    return { posPerm, facePerm, invFace };
+  });
+}
+const ROTATIONS = buildRotations();
+const rotateFacelets = (s, rot) => {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.posPerm[i]] = s[i];
+  return out.join('');
+};
+const mapBackMoves = (moves, rot) =>
+  moves.map((m) => rot.facePerm[(m / 3) | 0] * 3 + (m % 3));
+
+const NODES_PER_AXIS = Number(process.env.RUBIKS_NODES_PER_AXIS || 15000000);
+
+// Cubie multiplication: multiplyCubes(A, B) applies A first, then B.
+// invertCube returns the inverse cubie permutation.
+function multiplyCubes(A, B) {
+  return A.clone().cornerMultiply(B).edgeMultiply(B);
+}
+function invertCube(c) {
+  const inv = new Cube();
+  for (let i = 0; i < 8; i++) { inv.cp[c.cp[i]] = i; inv.co[c.cp[i]] = (3 - c.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { inv.ep[c.ep[i]] = i; inv.eo[c.ep[i]] = c.eo[i]; }
+  return inv;
+}
+const SOLVED_FACELETS = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+// The rotations as cubie permutations: parse the rotated solved cube
+// (V1's fromFacelets ignores the permuted centres).
+const RHO = ROTATIONS.map((rot) => Cube.fromFacelets(rotateFacelets(SOLVED_FACELETS, rot)));
+const RHO_INV = RHO.map((r) => invertCube(r));
+
+function testConj() {
+  // Brute-force: conjugate a 1-move scramble (both orders) and check it
+  // is still 1 move from solved; then solve it and check both move maps.
+  for (const scr of [0, 3, 6, 9, 12, 15]) {
+    const cube = new Cube().turn(scr);
+    const want = ((scr / 3) | 0) * 3 + ((3 - (scr % 3)) % 3);
+    for (let a = 1; a < 3; a++) {
+      const rho = RHO[a];
+      const rhoInv = RHO_INV[a];
+      const conjA = multiplyCubes(multiplyCubes(rho, cube), rhoInv); // rho, then c, then rho^-1
+      const conjB = multiplyCubes(multiplyCubes(rhoInv, cube), rho); // rho^-1, then c, then rho
+      for (const [name, conj] of [['A', conjA], ['B', conjB]]) {
+        let solvedBy = -1;
+        for (let m = 0; m < 18; m++) {
+          if (multiplyCubes(conj, new Cube().turn(m)).isSolved()) { solvedBy = m; break; }
+        }
+        console.error(`scramble ${moveName(scr)} (want ${moveName(want)}) axis ${a} conj${name}: solvedBy=${solvedBy < 0 ? 'NONE' : moveName(solvedBy)}`);
+      }
+    }
+  }
+}
+
+function testSymmetry() {
+  // Verifies the rotation machinery on random cubes: for each random
+  // scramble, rotating by rho, solving, and conjugating the moves back
+  // must solve the ORIGINAL cube canonically (isSolved), on every axis.
+  // Also checks the position maps are genuine permutations.
+  for (let a = 0; a < 3; a++) {
+    const seen = new Set(ROTATIONS[a].posPerm);
+    if (seen.size !== 54) throw new Error(`axis ${a}: posPerm is not a permutation`);
+    if (new Set(ROTATIONS[a].facePerm).size !== 6) throw new Error(`axis ${a}: facePerm is not a permutation`);
+  }
+  const mv = buildMoveTables();
+  const pr = buildPruningTables(mv);
+  const merge = buildMerge();
+  const solver = new Solver(mv, pr, merge);
+  let seed = 987654321;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed; };
+  let checked = 0;
+  for (let trial = 0; trial < 12; trial++) {
+    const cube = new Cube();
+    const nMoves = 16 + (rnd() % 3);
+    for (let i = 0; i < nMoves; i++) cube.turn(rnd() % 18);
+    const facelets = cube.toFacelets();
+    for (let a = 0; a < 3; a++) {
+      const conj = multiplyCubes(multiplyCubes(RHO[a], cube), RHO_INV[a]);
+      const moves = solver.solve(conj, 3000000);
+      if (!moves) throw new Error(`axis ${a}: no solution in probe budget`);
+      // Diagnose: do the solver's moves even solve the conjugated state?
+      const conjCheck = conj.clone();
+      for (const m of moves) conjCheck.turn(m);
+      if (!conjCheck.isSolved()) {
+        console.error(`  trial ${trial} axis ${a}: SOLVER BUG — moves do not solve the conjugated state (len ${moves.length})`);
+        throw new Error(`axis ${a}: solver returned an invalid solution for the conjugated state`);
+      }
+      const back = mapBackMoves(moves, ROTATIONS[a]);
+      const check = cube.clone();
+      for (const m of back) check.turn(m);
+      if (!check.isSolved()) {
+        console.error(`  trial ${trial} axis ${a}: MAP BUG — solver moves solve conjugated state (len ${moves.length}) but mapped-back does not solve original; mapped=[${back.map(moveName).join(' ')}]`);
+        throw new Error(`axis ${a}: mapped-back solution does not solve the original cube`);
+      }
+      checked++;
+    }
+    console.error(`  trial ${trial}: scramble ${nMoves} moves, all 3 axes map back and solve`);
+  }
+  console.error(`symmetry test passed (${checked} axis-solves verified)`);
+}
 
 function testRealCubes() {
   // Verifies move tables against real cubes: scramble a solved cube with
@@ -667,6 +840,8 @@ function testCoords() {
 function main() {
   if (process.env.TEST_COORDS) { testCoords(); return; }
   if (process.env.TEST_REAL) { testRealCubes(); return; }
+  if (process.env.TEST_SYM) { testSymmetry(); return; }
+  if (process.env.TEST_CONJ) { testConj(); return; }
   const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
   const mv = buildMoveTables();
@@ -680,15 +855,27 @@ function main() {
     const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
     const cube = Cube.fromFacelets(facelets);
     if (!cube) throw new Error(`invalid cube ${id}`);
-    const moves = solver.solve(cube, NODES_PER_CUBE);
-    if (!moves) throw new Error(`no solution found for ${id}`);
-    // Verify the solution really solves the cube before writing it.
-    const check = cube.clone();
-    for (const m of moves) check.turn(m);
-    if (!check.isSolved()) throw new Error(`solution does not solve ${id}`);
+    // Solve on all three phase-1 axes and keep the shortest solution
+    // that replays to the canonical solved state on the ORIGINAL cube.
+    let best = null;
+    for (let a = 0; a < 3; a++) {
+      // Conjugate the cube by the axis rotation (rho, then c, then
+      // rho^-1): the conjugated state has the same distance from solved
+      // but a different phase-1 axis. Solve it, map the moves back by
+      // the rotation's face permutation, and verify on the original.
+      const conj = multiplyCubes(multiplyCubes(RHO[a], cube), RHO_INV[a]);
+      const moves = solver.solve(conj, NODES_PER_AXIS);
+      if (!moves) continue;
+      const back = mapBackMoves(moves, ROTATIONS[a]);
+      const check = cube.clone();
+      for (const m of back) check.turn(m);
+      if (!check.isSolved()) throw new Error(`axis ${a} solution does not solve ${id}`);
+      if (!best || back.length < best.length) best = back;
+    }
+    if (!best) throw new Error(`no solution found for ${id}`);
     const outDir = join(outputDir, id);
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+    writeFileSync(join(outDir, 'solution.txt'), best.map(moveName).join(' ') + '\n');
   }
 }
 
