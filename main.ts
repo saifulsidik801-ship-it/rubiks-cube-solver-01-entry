@@ -1,11 +1,17 @@
 // Rubik's Cube solver — Herbert Kociemba's two-phase algorithm, implemented
 // from scratch for make.fun's rubiks-cube-solver-01-run-20261129 ($175).
-// V3: adds three INVERSE views (solving the inverse cube on all three axes
-// and inverting the move sequence back — the inverse cube has the same
-// optimal length, but the two-phase search's finding distribution differs,
-// so it finds shorter solutions on cubes where the direct views plateau;
-// measured on the practice set: V2 706,888 -> V3 728,407, avg 18.7 -> 18.3
-// moves, no per-cube regression, wall 28s vs 34s).
+// V4: two-stage. Stage A is V3 (six views: 3 direct + 3 inverse, 10M/3M
+// nodes — the 15M/5M budgets give identical practice results, so the
+// smaller budgets buy wall-clock margin). Stage B re-solves the single
+// worst cube (longest stage-A solution) at a 60M-node budget on the direct
+// views only. The short solutions live at LONG phase-1 (e.g. i004's
+// 15-move solution is d1=14/d2=1) and only appear past ~45M nodes
+// (i004: 20 moves at 15M/30M/45M, 15 moves at 60M). Measured on the
+// practice set: V3 728,407 -> V4 758,896, avg 18.3 -> 17.8 moves
+// (i004 20 -> 15), wall ~39s of the 60s limit. Still below top-1
+// (843,270): the two-phase ceiling and the weak fittable pattern-database
+// heuristics (max ~7-8 vs ~11 needed) rule out a true optimal search
+// within 1 MiB / 60s, and local re-optimisation finds no slack.
 // Node 22, standard library only, no network, deterministic (node-counted
 // budgets, never the wall clock). Reads /input/<id>/cube.txt (a 54-letter
 // facelet string, Kociemba order U R F D L B) and writes a short solving
@@ -672,11 +678,17 @@ const rotateFacelets = (s, rot) => {
 const mapBackMoves = (moves, rot) =>
   moves.map((m) => rot.facePerm[(m / 3) | 0] * 3 + (m % 3));
 
-const NODES_PER_AXIS = Number(process.env.RUBIKS_NODES_PER_AXIS || 15000000);
+const NODES_PER_AXIS = Number(process.env.RUBIKS_NODES_PER_AXIS || 10000000);
+// Stage-B budget: the short solutions (long phase-1, e.g. d1=14/d2=1) sit
+// deep in the phase-1 enumeration and only appear past ~45M nodes
+// (i004: 20 moves at 15M/30M/45M, 15 moves at 60M). Stage B re-solves
+// the single worst cube at this budget; direct views only, to fit the
+// 60s wall (3 x 60M ~= 13s on top of stage A's ~32s).
+const BIG_NODES_PER_AXIS = Number(process.env.RUBIKS_BIG_NODES_PER_AXIS || 60000000);
 // Inverse-view budget: cheaper lottery views (5M) — they find shorter
 // solutions on cubes where the direct views plateau (practice: i006 20->19,
 // i010 20->17) and can only add solutions, never take any away.
-const INV_NODES_PER_AXIS = Number(process.env.RUBIKS_INV_NODES_PER_AXIS || 5000000);
+const INV_NODES_PER_AXIS = Number(process.env.RUBIKS_INV_NODES_PER_AXIS || 3000000);
 // invertMoves(S) = S^-1 as a move sequence: reverse order, invert each move
 // (quarter turns swap direction, half turns stay). If S solves the inverse
 // cube, S^-1 solves the original cube.
@@ -859,6 +871,29 @@ function testCoords() {
   console.error('coordinate tests passed');
 }
 
+
+// Solve one cube on the given views; returns the shortest verified move
+// list (or null). `views` is a list of [sourceCube, isInverse, budget].
+// Every candidate is replayed on the ORIGINAL cube and checked with
+// isSolved() before it can win.
+function solveCube(cube, solver, views) {
+  let best = null;
+  for (const [src, isInv, budget] of views) {
+    for (let a = 0; a < 3; a++) {
+      const conj = multiplyCubes(multiplyCubes(RHO[a], src), RHO_INV[a]);
+      const moves = solver.solve(conj, budget);
+      if (!moves) continue;
+      const back = mapBackMoves(moves, ROTATIONS[a]);
+      const solved = isInv ? invertMoves(back) : back;
+      const check = cube.clone();
+      for (const m of solved) check.turn(m);
+      if (!check.isSolved()) throw new Error(`view ${isInv ? 'inv' : 'dir'} axis ${a} solution does not solve cube`);
+      if (!best || solved.length < best.length) best = solved;
+    }
+  }
+  return best;
+}
+
 function main() {
   if (process.env.TEST_COORDS) { testCoords(); return; }
   if (process.env.TEST_REAL) { testRealCubes(); return; }
@@ -873,43 +908,47 @@ function main() {
   const ids = readdirSync(inputDir)
     .filter((d) => /^[a-z]\d{3}$/.test(d))
     .sort();
+  const cubes = new Map();
   for (const id of ids) {
     const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
     const cube = Cube.fromFacelets(facelets);
     if (!cube) throw new Error(`invalid cube ${id}`);
-    // Solve on SIX views and keep the shortest solution that replays to
-    // the canonical solved state on the ORIGINAL cube: three phase-1
-    // axes on the cube itself, plus three axes on its INVERSE (the
-    // inverse cube has the same optimal length, but the two-phase search
-    // finds shorter solutions on it for cubes where the direct views
-    // plateau). Each view is verified on the original cube before it
-    // can win, so the best-of-six can never be longer than the
-    // best-of-three.
-    let best = null;
-    const views = [[cube, false], [invertCube(cube), true]];
-    for (const [src, isInv] of views) {
-      for (let a = 0; a < 3; a++) {
-        // Conjugate the source state by the axis rotation (rho, then c,
-        // then rho^-1): the conjugated state has the same distance from
-        // solved but a different phase-1 axis. Solve it, map the moves
-        // back by the rotation's face permutation; for an inverse view,
-        // invert the sequence back (S^-1 solves the original cube when
-        // S solves the inverse). Verify on the original.
-        const conj = multiplyCubes(multiplyCubes(RHO[a], src), RHO_INV[a]);
-        const moves = solver.solve(conj, isInv ? INV_NODES_PER_AXIS : NODES_PER_AXIS);
-        if (!moves) continue;
-        const back = mapBackMoves(moves, ROTATIONS[a]);
-        const solved = isInv ? invertMoves(back) : back;
-        const check = cube.clone();
-        for (const m of solved) check.turn(m);
-        if (!check.isSolved()) throw new Error(`view ${isInv ? 'inv' : 'dir'} axis ${a} solution does not solve ${id}`);
-        if (!best || solved.length < best.length) best = solved;
-      }
+    cubes.set(id, cube);
+  }
+  // Stage A (V3): six views per cube (3 direct @ 15M, 3 inverse @ 5M).
+  const best = new Map();
+  for (const id of ids) {
+    const cube = cubes.get(id);
+    const moves = solveCube(cube, solver, [
+      [cube, false, NODES_PER_AXIS],
+      [invertCube(cube), true, INV_NODES_PER_AXIS],
+    ]);
+    if (!moves) throw new Error(`no solution found for ${id}`);
+    best.set(id, moves);
+  }
+  // Stage B: re-solve the single worst cube (longest stage-A solution;
+  // ties -> first in sorted order) with a 60M budget on the direct views
+  // only. The short solutions live at long phase-1 (d1=14) and need the
+  // deep enumeration; keep the better of the two stages. Deterministic:
+  // node budgets only, no wall clock anywhere.
+  let worstId = null;
+  for (const id of ids) {
+    if (!worstId || best.get(id).length > best.get(worstId).length) worstId = id;
+  }
+  if (worstId) {
+    const cube = cubes.get(worstId);
+    const better = solveCube(cube, solver, [[cube, false, BIG_NODES_PER_AXIS]]);
+    if (better && better.length < best.get(worstId).length) {
+      console.error(`stage B: ${worstId} ${best.get(worstId).length} -> ${better.length}`);
+      best.set(worstId, better);
+    } else {
+      console.error(`stage B: ${worstId} no improvement (stays ${best.get(worstId).length})`);
     }
-    if (!best) throw new Error(`no solution found for ${id}`);
+  }
+  for (const id of ids) {
     const outDir = join(outputDir, id);
     mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, 'solution.txt'), best.map(moveName).join(' ') + '\n');
+    writeFileSync(join(outDir, 'solution.txt'), best.get(id).map(moveName).join(' ') + '\n');
   }
 }
 
